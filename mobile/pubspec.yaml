@@ -1,0 +1,41 @@
+name: biometric_payment
+description: Biometric payment terminal - iris and palmprint identification.
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+
+  # state
+  flutter_riverpod: ^2.5.1
+
+  # networking
+  dio: ^5.7.0
+
+  # navigation
+  go_router: ^14.6.1
+
+  # token storage
+  flutter_secure_storage: ^9.2.2
+
+  # capture
+  camera: ^0.11.0
+  permission_handler: ^11.3.1
+
+  # payments (Stripe test mode)
+  flutter_stripe: ^11.1.0
+
+  intl: ^0.19.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

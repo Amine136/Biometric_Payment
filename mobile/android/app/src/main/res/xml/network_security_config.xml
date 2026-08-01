@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  DEVELOPMENT ONLY.
+
+  Android 9 (API 28) and later block plain HTTP by default, so without this every request to a
+  local dev backend fails with "CLEARTEXT COMMUNICATION NOT PERMITTED".
+
+  This allows cleartext everywhere, because the backend runs on whatever LAN address the dev
+  machine happens to have and network-security-config matches literal hostnames, not CIDR ranges.
+  There is no way to write "any 192.168.x.x" here.
+
+  Before shipping: serve the API over HTTPS and delete this file plus the
+  android:networkSecurityConfig attribute in AndroidManifest.xml.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

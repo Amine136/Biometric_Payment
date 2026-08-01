@@ -1,0 +1,48 @@
+# python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# secrets
+.env
+
+# runtime data: databases, indexes and captured biometric images
+backend/data/
+backend/server.log
+
+# trained models are supplied separately, never committed
+backend/models/*.pth
+backend/models/*.pt
+backend/models/**/*.pt
+
+# built artefacts — too large for git, published as release assets instead
+dist/
+*.apk
+*.aab
+
+# flutter
+mobile/.dart_tool/
+mobile/build/
+mobile/.flutter-plugins*
+mobile/ios/Pods/
+mobile/ios/.symlinks/
+mobile/android/.gradle/
+mobile/android/.kotlin/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/.cxx/
+mobile/android/local.properties
+mobile/**/GeneratedPluginRegistrant.*
+
+# editors / os
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# local scratch: screenshots and stock test images, not part of the project
+sampels/
+photo_*.jpg
+photo_*.jpeg
+photo_*.png
