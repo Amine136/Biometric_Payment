@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/models.dart';
 
@@ -46,18 +47,89 @@ class _CaptureCameraState extends State<CaptureCamera> with WidgetsBindingObserv
   String? _error;
   bool _capturing = false;
 
+  /// Which lens is in use. Starts at the modality's natural choice and can be flipped at runtime.
+  ///
+  /// The back camera matters for iris specifically: it has autofocus where the front camera is
+  /// usually fixed-focus, and focus -- not resolution -- was the limit measured on 2026-08-01.
+  /// The cost is that the guide ring is unusable on your own eye, since you cannot see the screen,
+  /// so this is for someone else holding the phone.
+  CameraLensDirection? _lens;
+  List<CameraDescription> _cameras = const [];
+
+  /// Torch (the LED held continuously on, not a capture-time flash).
+  ///
+  /// Front cameras almost never have an LED, and asking one for `FlashMode.torch` throws a
+  /// CameraException that -- left uncaught -- takes the preview down with it. That is what happened
+  /// on 2026-08-01 when the owner tried to switch the torch on and "the camera stopped". So the
+  /// control is offered only on the back lens, every call is guarded, and a device that refuses
+  /// once is remembered rather than asked again.
+  bool _torchOn = false;
+  bool _torchUnavailable = false;
+
+  /// Either volume key also fires the shutter, matching every stock camera app.
+  ///
+  /// This is not a convenience. The back lens is the one worth using for iris -- it autofocuses
+  /// where the front camera does not -- and with the screen facing away the user cannot see the
+  /// button, let alone hit it without moving the phone. A key you can find by feel is the only
+  /// shutter that works in that position, and not jogging the phone at the moment of capture is
+  /// worth more than it sounds when focus is the measured limit.
+  ///
+  /// Android-only: `MainActivity` owns the key interception, and there is no iOS counterpart
+  /// (volume-as-shutter needs private API there). The on-screen button remains the fallback.
+  static const _volumeShutter = MethodChannel('biometric_payment/volume_shutter');
+
+  /// Which state currently owns the channel handler, since a channel only has room for one.
+  ///
+  /// Going from one capture screen straight to another overlaps them: Flutter runs the incoming
+  /// route's `initState` before the outgoing route is disposed, so an unconditional teardown would
+  /// tear down the *new* screen's handler and leave the volume keys quietly dead -- on-screen
+  /// button still working, nothing logged anywhere.
+  static _CaptureCameraState? _shutterOwner;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _setUpCamera();
+    _shutterOwner = this;
+    _volumeShutter.setMethodCallHandler(_onNativeCall);
+    _interceptVolumeKeys(true);
   }
 
   @override
   void dispose() {
+    if (identical(_shutterOwner, this)) {
+      _shutterOwner = null;
+      // Release the keys before tearing down, or volume stays captured for the rest of the session.
+      _interceptVolumeKeys(false);
+      _volumeShutter.setMethodCallHandler(null);
+    }
     WidgetsBinding.instance.removeObserver(this);
     _controller?.dispose();
     super.dispose();
+  }
+
+  Future<void> _interceptVolumeKeys(bool on) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _volumeShutter.invokeMethod('setIntercepting', on);
+    } on PlatformException catch (e) {
+      debugPrint('capture: volume shutter unavailable (${e.code})');
+    } on MissingPluginException {
+      // Running against a build without the native half. The button still works.
+      debugPrint('capture: no volume shutter on this build');
+    }
+  }
+
+  Future<dynamic> _onNativeCall(MethodCall call) async {
+    if (call.method != 'shutter') return null;
+    if (!mounted) return null;
+    // A result dialog or a pushed route can sit on top while this widget stays mounted, and a key
+    // pressed by feel must not fire a capture at a screen the user is no longer looking at.
+    if (!(ModalRoute.of(context)?.isCurrent ?? false)) return null;
+    if (widget.busy) return null;
+    await _capture();
+    return null;
   }
 
   @override
@@ -82,33 +154,122 @@ class _CaptureCameraState extends State<CaptureCamera> with WidgetsBindingObserv
       }
 
       // An iris shot is taken of the person facing the phone; a palm is presented to the back
-      // camera, which is also the sharper of the two.
-      final wanted = widget.modality == Modality.iris
-          ? CameraLensDirection.front
-          : CameraLensDirection.back;
+      // camera, which is also the sharper of the two. `_lens` overrides this once the user flips.
+      _cameras = cameras;
+      final wanted = _lens ??
+          (widget.modality == Modality.iris
+              ? CameraLensDirection.front
+              : CameraLensDirection.back);
       final camera = cameras.firstWhere(
         (c) => c.lensDirection == wanted,
         orElse: () => cameras.first,
       );
+      _lens = camera.lensDirection;
 
-      final controller = CameraController(
-        camera,
+      // `high` is only 720p, and that -- not the lens -- was the resolution ceiling on every
+      // capture up to 2026-08-01. At 720 wide a user who fills the guide ring gets a ~222 px iris
+      // and one who frames as loosely as the retake session did gets ~110 px, i.e. barely at the
+      // ISO/IEC 19794-6 100 px floor and never near its 200 px recommendation. Capturing larger
+      // multiplies the iris pixel count without asking the user to hold the phone any closer --
+      // and closer is the thing the front camera's fixed focus cannot do.
+      //
+      // Not every device can open every preset, and a camera that refuses to initialise is a
+      // dead capture screen rather than a degraded one, so walk down until one works.
+      final controller = await _openFirstWorking(camera, const [
+        ResolutionPreset.max,
+        ResolutionPreset.ultraHigh,
+        ResolutionPreset.veryHigh,
         ResolutionPreset.high,
-        enableAudio: false,
-        imageFormatGroup: ImageFormatGroup.jpeg,
-      );
-      await controller.initialize();
+      ]);
+      if (controller == null) {
+        setState(() => _error = 'Could not open the camera at any resolution.');
+        return;
+      }
       if (!mounted) {
         await controller.dispose();
         return;
       }
       setState(() {
         _controller = controller;
+        _torchOn = false; // a freshly opened controller always starts with the LED off
         _error = null;
       });
     } on CameraException catch (e) {
       setState(() => _error = e.description ?? 'Could not open the camera.');
     }
+  }
+
+  /// Whether this device offers a lens other than the one in use.
+  bool get _canFlip =>
+      _cameras.any((c) => c.lensDirection != _lens) && _lens != null;
+
+  Future<void> _flipLens() async {
+    final other = _cameras.firstWhere(
+      (c) => c.lensDirection != _lens,
+      orElse: () => _cameras.first,
+    );
+    final previous = _controller;
+    setState(() {
+      _controller = null; // drop the preview first: two open controllers can deadlock the camera
+      _lens = other.lensDirection;
+      // Torch state belongs to the controller being torn down, and the other lens may not have an
+      // LED at all -- so forget both the setting and any previous refusal.
+      _torchOn = false;
+      _torchUnavailable = false;
+    });
+    await previous?.dispose();
+    await _setUpCamera();
+  }
+
+  /// The torch is only worth offering on a lens that plausibly has an LED.
+  bool get _canTorch =>
+      _lens == CameraLensDirection.back &&
+      !_torchUnavailable &&
+      (_controller?.value.isInitialized ?? false);
+
+  Future<void> _toggleTorch() async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    final wanted = !_torchOn;
+    try {
+      await controller.setFlashMode(wanted ? FlashMode.torch : FlashMode.off);
+      if (mounted) setState(() => _torchOn = wanted);
+    } on CameraException catch (e) {
+      // Do NOT let this propagate: an unhandled failure here is what killed the preview before.
+      if (!mounted) return;
+      setState(() {
+        _torchOn = false;
+        _torchUnavailable = true;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('This camera has no torch (${e.code}).')),
+      );
+    }
+  }
+
+  /// Initialise `camera` at the best preset it accepts, or null if it accepts none.
+  Future<CameraController?> _openFirstWorking(
+    CameraDescription camera,
+    List<ResolutionPreset> presets,
+  ) async {
+    for (final preset in presets) {
+      final controller = CameraController(
+        camera,
+        preset,
+        enableAudio: false,
+        imageFormatGroup: ImageFormatGroup.jpeg,
+      );
+      try {
+        await controller.initialize();
+        debugPrint('capture: opened ${camera.lensDirection.name} at $preset '
+            '(${controller.value.previewSize})');
+        return controller;
+      } on CameraException catch (e) {
+        debugPrint('capture: $preset unavailable (${e.code}), trying the next one down');
+        await controller.dispose();
+      }
+    }
+    return null;
   }
 
   Future<void> _capture() async {
@@ -245,16 +406,90 @@ class _CaptureCameraState extends State<CaptureCamera> with WidgetsBindingObserv
           child: Center(
             child: working
                 ? const CircularProgressIndicator(color: Colors.white)
-                : FilledButton.icon(
-                    onPressed: _capture,
-                    icon: const Icon(Icons.camera_alt),
-                    label: Text(widget.actionLabel),
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 16),
-                    ),
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: _capture,
+                        icon: const Icon(Icons.camera_alt),
+                        label: Text(widget.actionLabel),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 16),
+                        ),
+                      ),
+                      // Nobody guesses at a hardware shutter, and the person who needs it most is
+                      // the one who cannot see this line by the time they need it -- so it has to
+                      // be read once, before the phone is turned around.
+                      if (Platform.isAndroid) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withAlpha(150),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: const Text(
+                            'or press a volume key',
+                            style: TextStyle(color: Colors.white, fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
           ),
         ),
+        // Lens switch. The back camera has autofocus where the front is usually fixed-focus, which
+        // is worth reaching for on iris -- but the guide ring is unusable on your own eye once the
+        // screen is facing away, so the label says which lens is live rather than just showing an
+        // icon the user has to decode mid-capture.
+        if (!working)
+          Positioned(
+            right: 12,
+            bottom: 44,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                if (_canTorch) ...[
+                  Tooltip(
+                    message: _torchOn
+                        ? 'Turn the light off'
+                        : 'Light the eye — brighter, but adds a reflection on the iris',
+                    child: FilledButton.tonalIcon(
+                      onPressed: _toggleTorch,
+                      icon: Icon(
+                        _torchOn ? Icons.flashlight_on : Icons.flashlight_off,
+                        size: 20,
+                      ),
+                      label: Text(_torchOn ? 'Light on' : 'Light'),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        backgroundColor:
+                            _torchOn ? Colors.amber.shade700 : Colors.black.withAlpha(140),
+                        foregroundColor: Colors.white,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                if (_canFlip)
+                  Tooltip(
+                    message: _lens == CameraLensDirection.front
+                        ? 'Switch to the back camera — sharper, but you cannot see the guide'
+                        : 'Switch to the selfie camera',
+                    child: FilledButton.tonalIcon(
+                      onPressed: _flipLens,
+                      icon: const Icon(Icons.flip_camera_ios, size: 20),
+                      label: Text(_lens == CameraLensDirection.front ? 'Selfie' : 'Back'),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        backgroundColor: Colors.black.withAlpha(140),
+                        foregroundColor: Colors.white,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
       ],
     );
   }
