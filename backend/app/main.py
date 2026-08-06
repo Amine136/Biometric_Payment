@@ -10,7 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.database import create_all
-from app.routes import auth, iris, palm, payment
+from app.routes import agents, auth, iris, palm, payment
+
 from app.services import faiss_index
 from app.services.recognition import get_recognizer
 
@@ -49,7 +50,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for module in (auth, iris, palm, payment):
+for module in (agents, auth, iris, palm, payment):
     app.include_router(module.router, prefix=settings.api_prefix)
 
 

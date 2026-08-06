@@ -21,6 +21,9 @@ final biometricServiceProvider =
     Provider<BiometricService>((ref) => BiometricService(ref.watch(apiClientProvider)));
 final paymentServiceProvider =
     Provider<PaymentService>((ref) => PaymentService(ref.watch(apiClientProvider)));
+final agentServiceProvider =
+    Provider<AgentService>((ref) => AgentService(ref.watch(apiClientProvider)));
+
 
 /// The signed-in user, or null. Everything that needs a fresh view of enrolment / card state
 /// calls [SessionController.refresh].

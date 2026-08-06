@@ -51,13 +51,57 @@ logger = logging.getLogger(__name__)
 _RING_INNER = 1.35
 _RING_OUTER = 2.00
 
+# Every gate threshold in config.py was measured on 720-wide frames, and none of them are
+# resolution-invariant: `param1`/`param2` inside HoughCircles are absolute Canny and accumulator
+# thresholds, `min_radius_px` is absolute, and Laplacian variance rises with resolution because a
+# bigger image resolves more edges. Raising the capture preset would therefore silently change what
+# every one of them means -- measured on 2026-08-01, an image scaled past ~1620 wide stopped being
+# detected at all (`no_iris_found`), because Hough's votes disperse as the radius grows.
+#
+# So detection and gating always happen at this width, which is what they were calibrated on, and
+# only the final crop is taken from the full-resolution frame. Capture resolution then buys exactly
+# what it should -- more pixels across the iris handed to the model -- and changes nothing about
+# which captures are accepted. Frames at or below this width are untouched.
+_WORK_WIDTH = 720
+
+# Ceiling on decoded frame width. A compliant capture puts the iris at ~0.154 of frame width, so
+# 3200 gives a ~490 px iris crop -- still more than double the 224 px the model resizes to, and
+# comfortably past ISO/IEC 19794-6's 200 px recommendation. Above this, extra sensor pixels are
+# discarded by that resize anyway, while decode time and memory keep growing: measured 2026-08-01,
+# locate_iris cost 359 ms at 2160 px wide and 1069 ms at 4000 px.
+_MAX_DECODE_WIDTH = 3200
+
 
 def _decode(image_bytes: bytes) -> Image.Image:
     try:
         image = Image.open(io.BytesIO(image_bytes))
+        # Cap the decode. A main-camera sensor at ResolutionPreset.max can hand us 8000 px frames,
+        # which cost seconds and hundreds of MB to decode -- for pixels nothing downstream can use,
+        # since the crop is resized to 224x224 before the model ever sees it. `draft()` makes
+        # libjpeg decode at a reduced scale directly, so this is nearly free rather than a resize
+        # after the fact. _MAX_DECODE_WIDTH still leaves the crop several times oversampled.
+        # Keyed on the SHORT side, because every fraction in this module is a fraction of the
+        # frame's width and a phone capture is portrait -- so the short side is what becomes the
+        # width after exif_transpose below. Capping on the long side instead would needlessly
+        # resample an ordinary 2448x3264 frame (measured: 404 ms -> 917 ms for no benefit).
+        if min(image.size) > _MAX_DECODE_WIDTH:
+            # draft() only steps in powers of two and never undershoots, so on its own it leaves
+            # anything up to 2x the cap. It is still worth calling first -- it makes the decode
+            # itself cheap -- and the resize then enforces the cap exactly.
+            image.draft(image.mode, (_MAX_DECODE_WIDTH, _MAX_DECODE_WIDTH))
+            if min(image.size) > _MAX_DECODE_WIDTH:
+                factor = _MAX_DECODE_WIDTH / min(image.size)
+                image = image.resize(
+                    (max(1, round(image.width * factor)), max(1, round(image.height * factor))),
+                    Image.LANCZOS,
+                )
         # Phone captures carry an EXIF rotation. Without this the search box is in the wrong place
         # on a portrait shot, and the crop lands on a cheek.
         return ImageOps.exif_transpose(image)
+    except Image.DecompressionBombError as exc:
+        # PIL refuses absurdly large images outright, before draft() gets a chance to shrink them.
+        # Without this the endpoint 500s on an upload it should simply decline.
+        raise RecognitionError("Image is too large to process") from exc
     except (UnidentifiedImageError, OSError) as exc:
         raise RecognitionError("Unreadable image file") from exc
 
@@ -84,15 +128,31 @@ def locate_iris(
     max_darkness_ratio: float,
     min_focus: float,
     pad: float = 1.05,
+    work_width: int = _WORK_WIDTH,
 ) -> tuple[Image.Image, dict]:
     """Find the iris disc and return it cropped, or raise CaptureRejected saying why not.
 
     The crop is square, centred on the disc, `pad` times its radius -- tight on the iris as the
     training notes require ("if you feed a full face **or full eye**, the model will output random
     noise"), with just enough margin that a slightly small radius estimate does not clip the limbus.
+
+    Detection and every gate run on a copy scaled to `work_width`; only the final crop is taken from
+    the full-resolution frame. See `_WORK_WIDTH` for why.
     """
     image = _decode(image_bytes)
-    gray_full = np.asarray(image.convert("L"), dtype=np.uint8)
+
+    # Detect at a fixed working width, crop at full resolution. `scale` maps back.
+    full_w = image.size[0]
+    scale = 1.0
+    if full_w > work_width:
+        scale = full_w / work_width
+        work = image.resize(
+            (work_width, max(1, round(image.size[1] / scale))), Image.LANCZOS
+        )
+    else:
+        work = image
+
+    gray_full = np.asarray(work.convert("L"), dtype=np.uint8)
     h, w = gray_full.shape
 
     # Search only the middle of the frame. The capture guide centres its reticle, so an iris found
@@ -135,7 +195,15 @@ def locate_iris(
     darkness, cx, cy, r, inside, ring = ranked[0]
 
     cx_full, cy_full = cx + x0, cy + y0
-    info = {"radius": float(r), "contrast": round(darkness, 3)}
+    # `radius` stays in working-image space, because every gate threshold is calibrated there.
+    # `diameter_px` is the real thing -- iris pixels in the frame as captured -- and it is what
+    # ISO/IEC 19794-6's 100 px floor and 200 px recommendation actually refer to. Reporting only the
+    # working-space radius understates a high-resolution capture by exactly `scale`.
+    info = {
+        "radius": float(r),
+        "contrast": round(darkness, 3),
+        "diameter_px": round(2 * r * scale),
+    }
 
     # --- gates ---------------------------------------------------------------
     if darkness > max_darkness_ratio:
@@ -166,6 +234,9 @@ def locate_iris(
             info,
         )
 
+    # Focus is judged on the working-resolution crop, deliberately. Laplacian variance is not
+    # comparable across resolutions, and `min_focus` was measured at this width; scoring the
+    # full-res crop instead would quietly relax the gate on a higher-resolution capture.
     crop_gray = gray_full[top: cy_full + box, left: cx_full + box]
     focus = float(cv2.Laplacian(crop_gray.astype(np.float64), cv2.CV_64F).var())
     info["focus"] = round(focus, 1)
@@ -177,8 +248,16 @@ def locate_iris(
             info,
         )
 
+    # Map the working-resolution box back onto the original frame, so the model receives every
+    # pixel the sensor captured across the iris rather than a 720-wide rescale of it.
+    crop_box = (left, top, cx_full + box, cy_full + box)
+    if scale != 1.0:
+        crop_box = tuple(int(round(v * scale)) for v in crop_box)
+        info["crop_px"] = crop_box[2] - crop_box[0]
+        info["source_width"] = full_w
+
     logger.info(
-        "iris roi: centre=(%d,%d) radius=%d darkness=%.3f focus=%.1f",
-        cx_full, cy_full, r, darkness, focus,
+        "iris roi: centre=(%d,%d) radius=%d darkness=%.3f focus=%.1f scale=%.2f crop=%dpx",
+        cx_full, cy_full, r, darkness, focus, scale, crop_box[2] - crop_box[0],
     )
-    return image.crop((left, top, cx_full + box, cy_full + box)), info
+    return image.crop(crop_box), info

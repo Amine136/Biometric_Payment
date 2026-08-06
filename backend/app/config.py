@@ -199,6 +199,15 @@ class Settings(BaseSettings):
     stripe_secret_key: str = ""
     default_currency: str = "eur"
 
+    # --- AI Agents -----------------------------------------------------------
+    gemini_api_key: str = ""
+    tavily_api_key: str = ""
+    virustotal_api_key: str = ""
+    agents_models_dir: Path = BACKEND_DIR / "models" / "agents"
+    agents_knowledge_dir: Path = BACKEND_DIR / "data" / "knowledge"
+    agents_faiss_dir: Path = BACKEND_DIR / "data" / "faiss_db"
+
+
     @property
     def sqlalchemy_url(self) -> str:
         if self.database_url:

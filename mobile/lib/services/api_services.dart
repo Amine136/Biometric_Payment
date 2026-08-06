@@ -144,3 +144,28 @@ class PaymentService {
         .toList(growable: false);
   }
 }
+
+/// AI Assistant, Merchant verification, and Security checks.
+class AgentService {
+  AgentService(this._api);
+
+  final ApiClient _api;
+
+  /// Post a prompt to the Master Router Agent (/agents/chat)
+  Future<Map<String, dynamic>> chat(String prompt, {Map<String, dynamic>? params}) async {
+    final data = await _api.postJson('/agents/chat', {
+      'prompt': prompt,
+      if (params != null) 'params': params,
+    }) as Map<String, dynamic>;
+    return data;
+  }
+
+  /// Direct merchant site risk check (/agents/merchant-check)
+  Future<Map<String, dynamic>> checkMerchant(String url) async {
+    final data = await _api.postJson('/agents/merchant-check', {
+      'url': url,
+    }) as Map<String, dynamic>;
+    return data;
+  }
+}
+

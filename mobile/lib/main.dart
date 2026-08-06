@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 
 import 'core/config.dart';
 import 'core/server_address.dart';
+import 'screens/agent_chat_screen.dart';
 import 'screens/auth_screens.dart';
 import 'screens/card_setup_screen.dart';
 import 'screens/enroll_screen.dart';
@@ -12,6 +13,7 @@ import 'screens/history_screen.dart';
 import 'screens/home_screen.dart';
 import 'screens/payment_screen.dart';
 import 'state/providers.dart';
+
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -83,6 +85,8 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(path: '/register', builder: (_, __) => const RegisterScreen()),
       GoRoute(path: '/card', builder: (_, __) => const CardSetupScreen()),
       GoRoute(path: '/history', builder: (_, __) => const HistoryScreen()),
+      GoRoute(path: '/chat', builder: (_, __) => const AgentChatScreen()),
+
       GoRoute(
         path: '/enroll/:modality',
         builder: (_, state) =>
